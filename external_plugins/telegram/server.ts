@@ -41,6 +41,9 @@ try {
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN
 const STATIC = process.env.TELEGRAM_ACCESS_MODE === 'static'
+const WEBHOOK_URL = process.env.TELEGRAM_WEBHOOK_URL    // e.g. https://codefi.tail3dbe93.ts.net
+const WEBHOOK_PORT = Number(process.env.TELEGRAM_WEBHOOK_PORT || '3847')
+const WEBHOOK_SECRET = process.env.TELEGRAM_WEBHOOK_SECRET || ''
 
 if (!TOKEN) {
   process.stderr.write(
@@ -621,10 +624,17 @@ function shutdown(): void {
   if (shuttingDown) return
   shuttingDown = true
   process.stderr.write('telegram channel: shutting down\n')
-  // bot.stop() signals the poll loop to end; the current getUpdates request
-  // may take up to its long-poll timeout to return. Force-exit after 2s.
+  // Force-exit after 2s regardless.
   setTimeout(() => process.exit(0), 2000)
-  void Promise.resolve(bot.stop()).finally(() => process.exit(0))
+  if (WEBHOOK_URL) {
+    // In webhook mode, delete the webhook so Telegram stops sending updates
+    // to a dead endpoint, then exit.
+    void bot.api.deleteWebhook().catch(() => {}).finally(() => process.exit(0))
+  } else {
+    // bot.stop() signals the poll loop to end; the current getUpdates request
+    // may take up to its long-poll timeout to return.
+    void Promise.resolve(bot.stop()).finally(() => process.exit(0))
+  }
 }
 process.stdin.on('end', shutdown)
 process.stdin.on('close', shutdown)
@@ -950,46 +960,108 @@ async function handleInbound(
 // Without this, any throw in a message handler stops polling permanently
 // (grammy's default error handler calls bot.stop() and rethrows).
 bot.catch(err => {
-  process.stderr.write(`telegram channel: handler error (polling continues): ${err.error}\n`)
+  process.stderr.write(`telegram channel: handler error: ${err.error}\n`)
 })
 
-// 409 Conflict = another getUpdates consumer is still active (zombie from a
-// previous session, or a second Claude Code instance). Retry with backoff
-// until the slot frees up instead of crashing on the first rejection.
-void (async () => {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      await bot.start({
-        onStart: info => {
-          botUsername = info.username
-          process.stderr.write(`telegram channel: polling as @${info.username}\n`)
-          void bot.api.setMyCommands(
-            [
-              { command: 'start', description: 'Welcome and setup guide' },
-              { command: 'help', description: 'What this bot can do' },
-              { command: 'status', description: 'Check your pairing status' },
-            ],
-            { scope: { type: 'all_private_chats' } },
-          ).catch(() => {})
-        },
-      })
-      return // bot.stop() was called — clean exit from the loop
-    } catch (err) {
-      if (err instanceof GrammyError && err.error_code === 409) {
-        const delay = Math.min(1000 * attempt, 15000)
-        const detail = attempt === 1
-          ? ' — another instance is polling (zombie session, or a second Claude Code running?)'
-          : ''
-        process.stderr.write(
-          `telegram channel: 409 Conflict${detail}, retrying in ${delay / 1000}s\n`,
-        )
-        await new Promise(r => setTimeout(r, delay))
-        continue
+async function initBot(): Promise<void> {
+  const me = await bot.api.getMe()
+  botUsername = me.username
+  void bot.api.setMyCommands(
+    [
+      { command: 'start', description: 'Welcome and setup guide' },
+      { command: 'help', description: 'What this bot can do' },
+      { command: 'status', description: 'Check your pairing status' },
+    ],
+    { scope: { type: 'all_private_chats' } },
+  ).catch(() => {})
+}
+
+if (WEBHOOK_URL) {
+  // ── Webhook mode ──────────────────────────────────────────────────────
+  // Receive updates via HTTP POST instead of long-polling. Requires a
+  // publicly reachable URL (e.g. Tailscale Funnel, ngrok, or a server).
+  await initBot()
+  const webhookPath = '/webhook'
+  const fullUrl = `${WEBHOOK_URL.replace(/\/+$/, '')}${webhookPath}`
+
+  // Generate a stable secret if none provided — Telegram sends it back
+  // in the X-Telegram-Bot-Api-Secret-Token header for verification.
+  const secret = WEBHOOK_SECRET || TOKEN!.split(':')[1]!.slice(0, 32)
+
+  await bot.api.setWebhook(fullUrl, { secret_token: secret })
+  process.stderr.write(`telegram channel: webhook set → ${fullUrl}\n`)
+
+  await bot.init()
+
+  const server = Bun.serve({
+    port: WEBHOOK_PORT,
+    async fetch(req) {
+      const url = new URL(req.url)
+
+      if (url.pathname === '/health') {
+        return new Response(JSON.stringify({ status: 'ok', mode: 'webhook', bot: `@${botUsername}` }), {
+          headers: { 'Content-Type': 'application/json' },
+        })
       }
-      // bot.stop() mid-setup rejects with grammy's "Aborted delay" — expected, not an error.
-      if (err instanceof Error && err.message === 'Aborted delay') return
-      process.stderr.write(`telegram channel: polling failed: ${err}\n`)
-      return
+
+      if (req.method === 'POST' && url.pathname === webhookPath) {
+        const secretHeader = req.headers.get('x-telegram-bot-api-secret-token')
+        if (secretHeader !== secret) {
+          return new Response('Unauthorized', { status: 401 })
+        }
+        try {
+          const update = await req.json()
+          await bot.handleUpdate(update)
+        } catch (err) {
+          process.stderr.write(`telegram channel: webhook handler error: ${err}\n`)
+        }
+        return new Response('OK')
+      }
+
+      return new Response('Not Found', { status: 404 })
+    },
+  })
+
+  process.stderr.write(`telegram channel: webhook server listening on port ${WEBHOOK_PORT}\n`)
+} else {
+  // ── Polling mode (original behavior) ──────────────────────────────────
+  // 409 Conflict = another getUpdates consumer is still active (zombie from a
+  // previous session, or a second Claude Code instance). Retry with backoff
+  // until the slot frees up instead of crashing on the first rejection.
+  void (async () => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await bot.start({
+          onStart: info => {
+            botUsername = info.username
+            process.stderr.write(`telegram channel: polling as @${info.username}\n`)
+            void bot.api.setMyCommands(
+              [
+                { command: 'start', description: 'Welcome and setup guide' },
+                { command: 'help', description: 'What this bot can do' },
+                { command: 'status', description: 'Check your pairing status' },
+              ],
+              { scope: { type: 'all_private_chats' } },
+            ).catch(() => {})
+          },
+        })
+        return
+      } catch (err) {
+        if (err instanceof GrammyError && err.error_code === 409) {
+          const delay = Math.min(1000 * attempt, 15000)
+          const detail = attempt === 1
+            ? ' — another instance is polling (zombie session, or a second Claude Code running?)'
+            : ''
+          process.stderr.write(
+            `telegram channel: 409 Conflict${detail}, retrying in ${delay / 1000}s\n`,
+          )
+          await new Promise(r => setTimeout(r, delay))
+          continue
+        }
+        if (err instanceof Error && err.message === 'Aborted delay') return
+        process.stderr.write(`telegram channel: polling failed: ${err}\n`)
+        return
+      }
     }
-  }
-})()
+  })()
+}
